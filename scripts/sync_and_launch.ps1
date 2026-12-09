@@ -49,22 +49,9 @@ function Invoke-GitWithTimeout {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
 
-    $outSb = New-Object System.Text.StringBuilder
-    $errSb = New-Object System.Text.StringBuilder
-    $outHandler = [System.Diagnostics.DataReceivedEventHandler]{
-        param($sender, $e)
-        if ($null -ne $e.Data) { [void]$outSb.AppendLine($e.Data) }
-    }
-    $errHandler = [System.Diagnostics.DataReceivedEventHandler]{
-        param($sender, $e)
-        if ($null -ne $e.Data) { [void]$errSb.AppendLine($e.Data) }
-    }
-    $proc.add_OutputDataReceived($outHandler)
-    $proc.add_ErrorDataReceived($errHandler)
-
     [void]$proc.Start()
-    $proc.BeginOutputReadLine()
-    $proc.BeginErrorReadLine()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
 
     $exited = $proc.WaitForExit($WaitMs)
     if (-not $exited) {
@@ -72,8 +59,8 @@ function Invoke-GitWithTimeout {
         return @{
             TimedOut = $true
             ExitCode = -1
-            Output   = $outSb.ToString().Trim()
-            Error    = $errSb.ToString().Trim()
+            Output   = ""
+            Error    = ""
         }
     }
 
@@ -81,8 +68,73 @@ function Invoke-GitWithTimeout {
     return @{
         TimedOut = $false
         ExitCode = $proc.ExitCode
-        Output   = $outSb.ToString().Trim()
-        Error    = $errSb.ToString().Trim()
+        Output   = $outTask.GetAwaiter().GetResult().Trim()
+        Error    = $errTask.GetAwaiter().GetResult().Trim()
+    }
+}
+
+function Invoke-ContextMeterRecoveryCheck {
+    param(
+        [switch]$DryRun
+    )
+
+    $stateDir = Join-Path $env:LOCALAPPDATA "AntigravityContextMeter"
+    $cliPath = Join-Path $stateDir "live-runtime\cli.js"
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd -or -not (Test-Path -LiteralPath $cliPath)) {
+        return
+    }
+
+    $runningProcs = Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue
+    if ($runningProcs -and (-not $DryRun)) {
+        return
+    }
+
+    try {
+        $checkRaw = (& $nodeCmd.Source $cliPath recover --check-only --json --state-dir $stateDir 2>$null) -join "`n"
+        if ([string]::IsNullOrWhiteSpace($checkRaw)) {
+            return
+        }
+        $checkRes = $checkRaw | ConvertFrom-Json
+    }
+    catch {
+        return
+    }
+
+    $inspected = $checkRes.inspected
+    if (-not $inspected) {
+        return
+    }
+
+    $needsRecovery = [bool]$inspected.needsRecovery
+    $blocked = [bool]($inspected.preflight -and $inspected.preflight.blocked)
+    if ($needsRecovery -and (-not $blocked)) {
+        if ($DryRun) {
+            if ($runningProcs) {
+                Write-Host "[DryRun] 检测到 Antigravity 已更新（版本 $($inspected.hostVersion)），当前客户端正在运行；实际启动且客户端未运行时将自动恢复中文界面与看板补丁。" -ForegroundColor Cyan
+            }
+            else {
+                Write-Host "[DryRun] 检测到 Antigravity 已更新（版本 $($inspected.hostVersion)），实际启动且客户端未运行时将自动恢复中文界面与看板补丁。" -ForegroundColor Cyan
+            }
+            return
+        }
+
+        Write-Host "[恢复] 检测到 Antigravity 更新覆盖了中文界面/看板补丁，正在自动恢复..." -ForegroundColor Cyan
+        try {
+            & $nodeCmd.Source $cliPath recover --state-dir $stateDir
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "[恢复完成] 中文界面与看板补丁已恢复。" -ForegroundColor Green
+            }
+            else {
+                Write-Host "[恢复提示] 自动恢复返回状态码 $LASTEXITCODE，将继续启动 Antigravity。" -ForegroundColor Yellow
+            }
+        }
+        catch {
+            Write-Host "[恢复提示] 自动恢复执行异常，将继续启动 Antigravity。" -ForegroundColor Yellow
+        }
+    }
+    elseif ($DryRun) {
+        Write-Host "[DryRun] 中文界面与看板补丁状态正常，无需恢复。" -ForegroundColor Green
     }
 }
 
@@ -128,6 +180,8 @@ if (-not $exe) {
     }
     exit 1
 }
+
+Invoke-ContextMeterRecoveryCheck -DryRun:$DryRun
 
 if ($DryRun) {
     Write-Host "[DryRun] 找到程序: $exe" -ForegroundColor Cyan
